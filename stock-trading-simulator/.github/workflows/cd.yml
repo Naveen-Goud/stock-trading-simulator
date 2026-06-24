@@ -1,0 +1,52 @@
+name: CD
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+
+jobs:
+  deploy:
+    if: github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up kubectl
+        uses: azure/setup-kubectl@v4
+
+      - name: Configure kubeconfig
+        run: |
+          mkdir -p $HOME/.kube
+          echo "${{ secrets.KUBE_CONFIG_BASE64 }}" | base64 -d > $HOME/.kube/config
+
+      - name: Set up Kustomize
+        uses: imranismail/setup-kustomize@v2
+
+      - name: Update image tags
+        run: |
+          cd infra/k8s/overlays/prod
+          kustomize edit set image \
+            stock-sim/user-service=ghcr.io/${{ github.repository }}/user-service:${{ github.event.workflow_run.head_sha }} \
+            stock-sim/trading-service=ghcr.io/${{ github.repository }}/trading-service:${{ github.event.workflow_run.head_sha }} \
+            stock-sim/portfolio-service=ghcr.io/${{ github.repository }}/portfolio-service:${{ github.event.workflow_run.head_sha }} \
+            stock-sim/market-data-service=ghcr.io/${{ github.repository }}/market-data-service:${{ github.event.workflow_run.head_sha }} \
+            stock-sim/notification-service=ghcr.io/${{ github.repository }}/notification-service:${{ github.event.workflow_run.head_sha }}
+
+      - name: Apply manifests
+        run: kubectl apply -k infra/k8s/overlays/prod
+
+      - name: Wait for rollout
+        run: |
+          for svc in user-service trading-service portfolio-service market-data-service notification-service api-gateway; do
+            kubectl rollout status deployment/$svc -n stock-sim --timeout=300s
+          done
+
+      - name: Rollback on failure
+        if: failure()
+        run: |
+          for svc in user-service trading-service portfolio-service market-data-service notification-service api-gateway; do
+            kubectl rollout undo deployment/$svc -n stock-sim
+          done
